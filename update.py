@@ -8,7 +8,8 @@ derived series, merges any values you typed into manual_data.csv, and writes
 data.json for index.html.
 
 Usage:
-    python update.py                  # update everything
+    python update.py                  # incremental update (recommended)
+    python update.py --full           # download full history for all series
     python update.py us10y gold       # update only these series ids
     FRED_API_KEY=xxxx python update.py   # optional: use the official FRED API
 
@@ -26,9 +27,11 @@ import json
 import os
 import sys
 import time
+import shutil
+import subprocess
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERIES_FILE = os.path.join(HERE, "series.json")
@@ -47,17 +50,71 @@ def num_to_iso(n):
     return date.fromordinal(EPOCH.toordinal() + n).isoformat()
 
 
-def http_get(url, tries=3, timeout=40):
+def http_get(url, tries=1, timeout=15):
+    """Download using Windows curl (tested on this PC) with urllib as fallback."""
+    curl = shutil.which("curl.exe") or shutil.which("curl")
     last = None
     for i in range(tries):
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.read()
+            if curl:
+                # curl follows redirects and returns the response body as bytes.
+                # --fail makes HTTP errors visible instead of saving an error page.
+                result = subprocess.run(
+                    [curl, "-L", "--fail", "--silent", "--show-error",
+                     "--connect-timeout", "8", "--max-time", str(timeout),
+                     "-A", UA, url],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=timeout + 5, check=False
+                )
+                if result.returncode == 0 and result.stdout:
+                    return result.stdout
+                detail = result.stderr.decode("utf-8", errors="replace").strip()
+                last = RuntimeError(detail or f"curl exited with code {result.returncode}")
+            else:
+                req = urllib.request.Request(url, headers={"User-Agent": UA})
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return r.read()
         except Exception as e:  # noqa: BLE001
             last = e
-            time.sleep(1.5 * (i + 1))
-    raise RuntimeError(f"GET failed: {last}")
+        if i < tries - 1:
+            delay = (2, 5, 10)[min(i, 2)]
+            print(f"      retry {i + 1}/{tries - 1} after {type(last).__name__}; waiting {delay}s", flush=True)
+            time.sleep(delay)
+    raise RuntimeError(f"Download failed after {tries} attempts: {last}")
+
+
+def incremental_start(series, previous, full=False):
+    """Choose a short overlapping window instead of redownloading all history."""
+    if full or not previous or not previous.get("t"):
+        return series["start"]
+    last_day = num_to_iso(max(previous["t"]))
+    source = series["source"]
+    if source == "yahoo":
+        overlap_days = 30
+    elif source == "cftc":
+        overlap_days = 120
+    elif source == "fred":
+        # YoY needs a year of raw history to calculate the newest transformed
+        # observations. Other FRED series need only a modest revision window.
+        tr = series.get("transform") or ""
+        overlap_days = 450 if tr == "yoy" else 240 if tr.startswith("diff") else 180
+    else:
+        overlap_days = 180
+    recent = (date.fromisoformat(last_day) - timedelta(days=overlap_days)).isoformat()
+    return max(series["start"], recent)
+
+
+def merge_points(previous, new_points):
+    """Merge by date; fresh overlapping observations replace older revisions."""
+    merged = {}
+    if previous and previous.get("t") and previous.get("v"):
+        for t, v in zip(previous["t"], previous["v"]):
+            merged[num_to_iso(t)] = v
+    for d, v in new_points:
+        merged[d[:10]] = v
+    rows = sorted(merged.items())
+    return {"t": [day_num(d) for d, _ in rows],
+            "v": [round(float(v), 6) for _, v in rows]}
 
 
 # ----------------------------- fetchers -----------------------------
@@ -179,7 +236,9 @@ def load_manual():
 
 
 def main():
-    only = set(a for a in sys.argv[1:] if not a.startswith("-"))
+    args = [a for a in sys.argv[1:] if not a.startswith("-")]
+    only = set(args)
+    full = "--full" in sys.argv[1:]
     series = json.load(open(SERIES_FILE, encoding="utf-8"))
     old = {}
     if os.path.exists(DATA_FILE):
@@ -206,14 +265,17 @@ def main():
                     status[sid] = {"ok": None, "checked": now, "nodata": True}
                     continue
                 pts = sorted(rows.items())
-            elif src == "fred":
-                pts = fetch_fred(s["code"], s["start"])
-            elif src == "yahoo":
-                pts = fetch_yahoo(s["code"], s["start"])
-            elif src == "cftc":
-                pts = fetch_cftc(s["code"], s["start"])
             else:
-                raise RuntimeError("unknown source " + src)
+                previous = data.get(sid)
+                start = incremental_start(s, previous, full=full)
+                if src == "fred":
+                    pts = fetch_fred(s["code"], start)
+                elif src == "yahoo":
+                    pts = fetch_yahoo(s["code"], start)
+                elif src == "cftc":
+                    pts = fetch_cftc(s["code"], start)
+                else:
+                    raise RuntimeError("unknown source " + src)
             if not pts:
                 raise RuntimeError("no observations returned")
             if src == "fred":
@@ -222,16 +284,19 @@ def main():
                     pts = [(d, v * s["scale"]) for d, v in pts]
                 if not pts:
                     raise RuntimeError("no observations after transform")
-            data[sid] = {"t": [day_num(d) for d, _ in pts], "v": [round(v, 6) for _, v in pts]}
-            status[sid] = {"ok": True, "checked": now, "last": pts[-1][0], "n": len(pts)}
+            previous = data.get(sid)
+            data[sid] = merge_points(previous, pts)
+            last_date = num_to_iso(data[sid]["t"][-1])
+            status[sid] = {"ok": True, "checked": now, "last": last_date,
+                           "n": len(data[sid]["t"]), "mode": "full" if full else "incremental"}
             ok += 1
-            print(f"ok    {sid:<14} {src:<6} {s['code']:<18} n={len(pts)} last={pts[-1][0]}")
+            print(f"ok    {sid:<14} {src:<6} {s['code']:<18} total={len(data[sid]['t'])} last={last_date}", flush=True)
         except Exception as e:  # noqa: BLE001
             fails += 1
             status[sid] = {**status.get(sid, {}), "ok": False, "checked": now, "error": str(e)[:200]}
-            print(f"FAIL  {sid:<14} {src:<6} {s['code']:<18} {e}")
+            print(f"FAIL  {sid:<14} {src:<6} {s['code']:<18} {e}", flush=True)
         if src in ("fred", "yahoo", "cftc"):
-            time.sleep(0.35)
+            time.sleep(0.10)
 
     for s in series:
         if s["source"] != "derived":
@@ -245,19 +310,22 @@ def main():
             data[sid] = {"t": t, "v": [round(x, 6) for x in v]}
             status[sid] = {"ok": True, "checked": now, "last": num_to_iso(t[-1]), "n": len(t)}
             ok += 1
-            print(f"ok    {sid:<14} derived")
+            print(f"ok    {sid:<14} derived", flush=True)
         except Exception as e:  # noqa: BLE001
             fails += 1
             data.pop(sid, None)
             status[sid] = {"ok": False, "checked": now, "error": str(e)[:200]}
-            print(f"FAIL  {sid:<14} derived {e}")
+            print(f"FAIL  {sid:<14} derived {e}", flush=True)
 
     out = {"generated": now, "demo": False, "meta": series, "status": status, "data": data}
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
+    # Atomic replacement: a crash during writing cannot leave a truncated data.json.
+    tmp_file = DATA_FILE + ".tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
         json.dump(out, f, separators=(",", ":"))
+    os.replace(tmp_file, DATA_FILE)
     n_manual = sum(1 for x in status.values() if x.get("nodata"))
     print(f"\nWrote {DATA_FILE} ({os.path.getsize(DATA_FILE)/1e6:.1f} MB): {ok} updated, {fails} failed, "
-          f"{n_manual} manual series still have no rows in manual_data.csv.")
+          f"{n_manual} manual series still have no rows in manual_data.csv.", flush=True)
     return 0 if ok else 1
 
 
