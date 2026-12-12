@@ -1,0 +1,17 @@
+{
+  "_note": "Editable. Dates are YYYY-MM-DD. regimes = shaded bands, events = dashed vertical lines. NBER dates are the official US recession dates; the other items are dated events, not claims about cause.",
+  "regimes": [
+    { "from": "1990-07-01", "to": "1991-03-31", "label": "US recession (NBER)" },
+    { "from": "2001-03-01", "to": "2001-11-30", "label": "US recession (NBER)" },
+    { "from": "2007-12-01", "to": "2009-06-30", "label": "US recession (NBER)" },
+    { "from": "2020-02-01", "to": "2020-04-30", "label": "US recession (NBER)" },
+    { "from": "2022-03-16", "to": "2023-07-26", "label": "Fed hiking cycle", "color": "rgba(76,194,255,0.07)" }
+  ],
+  "events": [
+    { "at": "2008-09-15", "label": "Lehman" },
+    { "at": "2020-03-15", "label": "Fed to zero + QE" },
+    { "at": "2022-02-24", "label": "Russia-Ukraine" },
+    { "at": "2023-03-10", "label": "SVB" },
+    { "at": "2025-04-02", "label": "US tariff announcements" }
+  ]
+}
